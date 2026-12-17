@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"log"
 	"math"
 	"os"
@@ -78,6 +80,11 @@ type xpathStats struct {
 	initial_drop_counter     uint64
 	periodic_drop_counter    uint64
 	wrap_counter             uint64
+	wrap_first_leaves        map[uint64]struct{}
+	last_eom_timestamp       uint64
+	eoms_in_wrap             uint64
+	eom_counter              uint64
+	non_eom_seen             bool
 	Eos                      bool
 }
 
@@ -90,6 +97,9 @@ var periodic_stats_updated bool = false
 // drop-on-full enqueue in HandleRPC this caps the memory held by in-flight
 // stats samples while absorbing short bursts at high packet rates.
 const statsChanBufSize = 65536
+
+// maxWrapFirstLeaves bounds the per-wrap set of first-leaf hashes for streams that never repeat.
+const maxWrapFirstLeaves = 1 << 20
 
 // statPkt carries the minimal data captured on the gRPC receive goroutine so
 // that all heavy stats processing can run on a dedicated worker goroutine.
@@ -353,6 +363,23 @@ func (h *statshandler) processStatsPkt(pkt *statPkt) {
 				}
 			}
 
+			nowMs := uint64(time.Now().UnixMilli())
+			// A wrap ends at the last EOM seen before a packet's first leaf repeats.
+			leafHash, hasLeaf := firstLeafHash(v.GetUpdate())
+			_, repeated := xstats.wrap_first_leaves[leafHash]
+			if len(xstats.wrap_first_leaves) >= maxWrapFirstLeaves || (hasLeaf && repeated && xstats.eoms_in_wrap > 0) {
+				if xstats.eoms_in_wrap > 0 {
+					xstats.closeWrap()
+				}
+				xstats.wrap_first_leaves = nil
+			}
+			if hasLeaf {
+				if xstats.wrap_first_leaves == nil {
+					xstats.wrap_first_leaves = map[uint64]struct{}{}
+				}
+				xstats.wrap_first_leaves[leafHash] = struct{}{}
+			}
+
 			xstats.sequence_number = stat.SequenceNumber
 			xstats.cur_packets_per_wrap += 1
 			xstats.cur_bytes_per_wrap += uint64(pkt.wireLength)
@@ -404,53 +431,67 @@ func (h *statshandler) processStatsPkt(pkt *statPkt) {
 			}
 			xstats.avg_inter_pkt_delay = (xstats.avg_inter_pkt_delay + inter_pkt_delay) / 2
 
+			if xstats.wrap_start_timestamp == 0 {
+				xstats.wrap_start_timestamp = nowMs
+			}
 			if stat.Eom {
-				if xstats.wrap_start_timestamp != 0 {
-					xstats.wrap_time = uint64(time.Now().UnixMilli()) - xstats.wrap_start_timestamp
+				xstats.last_eom_timestamp = nowMs
+				xstats.eoms_in_wrap++
+				xstats.eom_counter++
+				// A path whose packets outside initial sync all carry EOM has one-packet wraps.
+				if !xstats.non_eom_seen {
+					xstats.closeWrap()
 				}
-				// Skip sort/percentile/join for the first wrap (initial sync data is
-				// not representative and can be orders of magnitude larger than a
-				// normal periodic wrap, causing a worker stall).
-				if xstats.wrap_counter >= 1 {
-					xstats.percentile_pkt_size = ""
-					sort.Float64s(xstats.size_pkts_wrap)
-					for i := 10; i <= 90; i += 10 {
-						percentileValue := percentile(xstats.size_pkts_wrap, float64(i))
-						xstats.percentile_pkt_size += fmt.Sprintf("%d:%f,", i, percentileValue)
-					}
-					xstats.percentile_pkt_size += fmt.Sprintf("95:%f,99:%f", percentile(xstats.size_pkts_wrap, 95), percentile(xstats.size_pkts_wrap, 99))
-					xstats.percentile_latency = ""
-					sort.Float64s(xstats.latency_wrap)
-					for i := 50; i <= 80; i += 10 {
-						percentileValue := percentile(xstats.latency_wrap, float64(i))
-						xstats.percentile_latency += fmt.Sprintf("%d:%f,", i, percentileValue)
-					}
-					xstats.percentile_latency += fmt.Sprintf("85:%f,90:%f,95:%f", percentile(xstats.latency_wrap, 85), percentile(xstats.latency_wrap, 90), percentile(xstats.latency_wrap, 95))
-					for i := 96; i <= 100; i++ {
-						percentileValue := percentile(xstats.latency_wrap, float64(i))
-						xstats.percentile_latency += fmt.Sprintf(",%d:%f", i, percentileValue)
-					}
-					xstats.cur_wrap_inter_pkt_delay = strings.Join(xstats.delay_pkts_wrap[:], ",")
-				}
-				xstats.size_pkts_wrap = []float64{}
-				xstats.latency_wrap = []float64{}
-				xstats.wrap_start_timestamp = 0
-				xstats.packets_per_wrap = xstats.cur_packets_per_wrap
-				xstats.bytes_per_wrap = xstats.cur_bytes_per_wrap
-				xstats.cur_packets_per_wrap = 0
-				xstats.cur_bytes_per_wrap = 0
-				xstats.wrap_inter_pkt_delay = ""
-				xstats.delay_pkts_wrap = []string{}
-
-				xstats.wrap_counter++
-			} else if xstats.wrap_start_timestamp == 0 {
-				xstats.wrap_start_timestamp = uint64(time.Now().UnixMilli())
+			} else if stat.SequenceNumber < gGnmiJuniperIsyncSeqNumBegin || stat.SequenceNumber > gGnmiJuniperIsyncSeqNumEnd {
+				xstats.non_eom_seen = true
 			}
 			xstats.prev_timestamp = stat.Timestamp
 
 			h.xpathStats[path] = xstats
 		}
 	}
+}
+
+// closeWrap finalises the stats of the current wrap and resets the per-wrap state.
+func (x *xpathStats) closeWrap() {
+	x.wrap_time = x.last_eom_timestamp - x.wrap_start_timestamp
+	// Skip sort/percentile/join for the first wrap (initial sync data is
+	// not representative and can be orders of magnitude larger than a
+	// normal periodic wrap, causing a worker stall).
+	if x.wrap_counter >= 1 {
+		x.percentile_pkt_size = ""
+		sort.Float64s(x.size_pkts_wrap)
+		for i := 10; i <= 90; i += 10 {
+			percentileValue := percentile(x.size_pkts_wrap, float64(i))
+			x.percentile_pkt_size += fmt.Sprintf("%d:%f,", i, percentileValue)
+		}
+		x.percentile_pkt_size += fmt.Sprintf("95:%f,99:%f", percentile(x.size_pkts_wrap, 95), percentile(x.size_pkts_wrap, 99))
+		x.percentile_latency = ""
+		sort.Float64s(x.latency_wrap)
+		for i := 50; i <= 80; i += 10 {
+			percentileValue := percentile(x.latency_wrap, float64(i))
+			x.percentile_latency += fmt.Sprintf("%d:%f,", i, percentileValue)
+		}
+		x.percentile_latency += fmt.Sprintf("85:%f,90:%f,95:%f", percentile(x.latency_wrap, 85), percentile(x.latency_wrap, 90), percentile(x.latency_wrap, 95))
+		for i := 96; i <= 100; i++ {
+			percentileValue := percentile(x.latency_wrap, float64(i))
+			x.percentile_latency += fmt.Sprintf(",%d:%f", i, percentileValue)
+		}
+		x.cur_wrap_inter_pkt_delay = strings.Join(x.delay_pkts_wrap[:], ",")
+	}
+	x.size_pkts_wrap = []float64{}
+	x.latency_wrap = []float64{}
+	x.wrap_start_timestamp = 0
+	x.packets_per_wrap = x.cur_packets_per_wrap
+	x.bytes_per_wrap = x.cur_bytes_per_wrap
+	x.cur_packets_per_wrap = 0
+	x.cur_bytes_per_wrap = 0
+	x.wrap_inter_pkt_delay = ""
+	x.delay_pkts_wrap = []string{}
+	x.eoms_in_wrap = 0
+	x.wrap_first_leaves = nil
+
+	x.wrap_counter++
 }
 
 func (h *statshandler) getKPIStats(subResponse *gnmi_pb.SubscribeResponse) *kpiStats {
@@ -507,6 +548,35 @@ func (h *statshandler) getKPIStats(subResponse *gnmi_pb.SubscribeResponse) *kpiS
 	}
 	return stats
 
+}
+
+// firstLeafHash identifies a packet by its first data leaf (path and keys).
+func firstLeafHash(notif *gnmi_pb.Notification) (uint64, bool) {
+	for _, u := range notif.GetUpdate() {
+		elems := u.GetPath().GetElem()
+		if n := len(elems); n > 0 && strings.HasPrefix(elems[n-1].GetName(), gGnmiJuniperInternalFieldsPrefix) {
+			continue
+		}
+		hasher := fnv.New64a()
+		hashPathElems(hasher, notif.GetPrefix().GetElem())
+		hashPathElems(hasher, elems)
+		return hasher.Sum64(), true
+	}
+	return 0, false
+}
+
+func hashPathElems(hasher hash.Hash64, elems []*gnmi_pb.PathElem) {
+	for _, pe := range elems {
+		hasher.Write([]byte("/" + pe.GetName()))
+		keys := make([]string, 0, len(pe.GetKey()))
+		for k := range pe.GetKey() {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			hasher.Write([]byte("[" + k + "=" + pe.GetKey()[k] + "]"))
+		}
+	}
 }
 
 // trackKeyCardinality records the distinct values seen for each tag key of a
@@ -724,6 +794,7 @@ func (h *statshandler) printStatsRate() {
 				"initial_drop_counter":  int64(v.initial_drop_counter),
 				"periodic_drop_counter": int64(v.periodic_drop_counter),
 				"wrap_counter":          int64(v.wrap_counter),
+				"eom_counter":           int64(v.eom_counter),
 				"wrap_inter_pkt_delay":  v.cur_wrap_inter_pkt_delay,
 				"percentile_pkt_size":   v.percentile_pkt_size,
 				"percentile_latency":    v.percentile_latency,

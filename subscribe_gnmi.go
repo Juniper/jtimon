@@ -464,6 +464,8 @@ func gnmiHandleResponse(jctx *JCtx, rsp *gnmi.SubscribeResponse) error {
 		}
 		parseOutput.xpaths["eom"] = strconv.FormatBool(hdrExt.GetEom())
 		parseOutput.xpaths["sequence_number"] = int64(hdrExt.GetSequenceNumber())
+		// parseOutput.xpaths["StreamCreationTimestamp"] = int64(hdrExt.GetStreamCreationTimestamp())
+		// parseOutput.xpaths["PayloadExportTimestamp"] = int64(hdrExt.GetExportTimestamp())
 	}
 
 	if *print || IsVerboseLogging(jctx) {
